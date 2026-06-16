@@ -1,0 +1,904 @@
+import Constants from 'expo-constants';
+import { StatusBar } from 'expo-status-bar';
+import * as Speech from 'expo-speech';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Alert,
+  KeyboardAvoidingView,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
+import {
+  SafeAreaProvider,
+  useSafeAreaInsets,
+} from 'react-native-safe-area-context';
+
+import { exportVerses, importVerses } from './src/backup';
+import {
+  countMemorized,
+  isMemorized,
+  milestoneMessage,
+  randomPraise,
+} from './src/encouragement';
+import { toFillGaps, toFirstLetters } from './src/hints';
+import { compareByReference } from './src/reference';
+import {
+  cancelReminder,
+  ensureAndroidChannel,
+  onReminderTapped,
+  reminderSupported,
+  requestPermission,
+  scheduleDailyReminder,
+} from './src/notifications';
+import { applyGrade, createVerse, getDueVerses, previewInterval } from './src/srs';
+import {
+  loadReminder,
+  loadVerses,
+  ReminderSettings,
+  saveReminder,
+  saveVerses,
+} from './src/storage';
+import {
+  TextScaleName,
+  textScaleLabels,
+  textScaleOrder,
+  ThemeName,
+  themeLabels,
+  themeOrder,
+} from './src/theme';
+import { ThemeProvider, useTheme } from './src/ThemeContext';
+import { Grade, HelpMode, Verse } from './src/types';
+
+type Tab = 'review' | 'verses' | 'stats' | 'settings';
+
+// Punto di ingresso: avvolge l'app nei provider di area sicura e tema.
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <ThemeProvider>
+        <Root />
+      </ThemeProvider>
+    </SafeAreaProvider>
+  );
+}
+
+function Root() {
+  const { styles, colors } = useTheme();
+  const insets = useSafeAreaInsets();
+
+  const [verses, setVerses] = useState<Verse[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [tab, setTab] = useState<Tab>('review');
+
+  // Carica i versetti all'avvio.
+  useEffect(() => {
+    loadVerses().then((v) => {
+      setVerses(v);
+      setLoaded(true);
+    });
+  }, []);
+
+  // Prepara il canale delle notifiche e, quando l'utente tocca il promemoria,
+  // apre direttamente la schermata del ripasso.
+  useEffect(() => {
+    ensureAndroidChannel();
+    const unsubscribe = onReminderTapped(() => setTab('review'));
+    return unsubscribe;
+  }, []);
+
+  // Salva ogni volta che cambiano (dopo il primo caricamento).
+  useEffect(() => {
+    if (loaded) saveVerses(verses);
+  }, [verses, loaded]);
+
+  const upsertVerse = useCallback((verse: Verse) => {
+    setVerses((prev) => {
+      const idx = prev.findIndex((v) => v.id === verse.id);
+      if (idx === -1) return [...prev, verse];
+      const copy = [...prev];
+      copy[idx] = verse;
+      return copy;
+    });
+  }, []);
+
+  const deleteVerse = useCallback((id: string) => {
+    setVerses((prev) => prev.filter((v) => v.id !== id));
+  }, []);
+
+  // Import: unisce (aggiorna per id) oppure sostituisce tutto.
+  const importMerge = useCallback((imported: Verse[], mode: 'merge' | 'replace') => {
+    setVerses((prev) => {
+      if (mode === 'replace') return imported;
+      const map = new Map(prev.map((v) => [v.id, v]));
+      for (const v of imported) map.set(v.id, v);
+      return Array.from(map.values());
+    });
+  }, []);
+
+  return (
+    <View style={styles.safe}>
+      <StatusBar style={colors.statusBar} />
+      <View style={[styles.header, { paddingTop: insets.top + 14 }]}>
+        <Text style={styles.headerTitle}>Memorizza le Scritture</Text>
+      </View>
+
+      <View style={styles.body}>
+        {tab === 'review' && <ReviewScreen verses={verses} onUpdate={upsertVerse} />}
+        {tab === 'verses' && (
+          <VersesScreen verses={verses} onSave={upsertVerse} onDelete={deleteVerse} />
+        )}
+        {tab === 'stats' && <StatsScreen verses={verses} />}
+        {tab === 'settings' && (
+          <SettingsScreen verses={verses} onImportVerses={importMerge} />
+        )}
+      </View>
+
+      <View style={[styles.tabBar, { paddingBottom: insets.bottom + 8 }]}>
+        <TabButton label="Ripasso" icon="📖" active={tab === 'review'} onPress={() => setTab('review')} />
+        <TabButton label="Versetti" icon="✍️" active={tab === 'verses'} onPress={() => setTab('verses')} />
+        <TabButton label="Progressi" icon="📊" active={tab === 'stats'} onPress={() => setTab('stats')} />
+        <TabButton label="Impostazioni" icon="⚙️" active={tab === 'settings'} onPress={() => setTab('settings')} />
+      </View>
+    </View>
+  );
+}
+
+function TabButton({
+  label,
+  icon,
+  active,
+  onPress,
+}: {
+  label: string;
+  icon: string;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const { styles } = useTheme();
+  return (
+    <Pressable style={styles.tabBtn} onPress={onPress}>
+      <Text style={[styles.tabIcon, active && styles.tabIconActive]}>{icon}</Text>
+      <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/* ----------------------------- RIPASSO ----------------------------- */
+
+function ReviewScreen({
+  verses,
+  onUpdate,
+}: {
+  verses: Verse[];
+  onUpdate: (v: Verse) => void;
+}) {
+  const { styles, colors } = useTheme();
+  const [queue, setQueue] = useState<Verse[] | null>(null);
+  const [help, setHelp] = useState<HelpMode>('hidden');
+  const [revealed, setRevealed] = useState(false);
+  const [praise, setPraise] = useState<string | null>(null);
+
+  const dueCount = useMemo(() => getDueVerses(verses).length, [verses]);
+
+  // Il messaggio di incoraggiamento sparisce da solo dopo qualche secondo.
+  useEffect(() => {
+    if (!praise) return;
+    const t = setTimeout(() => setPraise(null), 6000);
+    return () => clearTimeout(t);
+  }, [praise]);
+
+  const startSession = () => {
+    setQueue(getDueVerses(verses));
+    setHelp('hidden');
+    setRevealed(false);
+    setPraise(null);
+  };
+
+  const grade = (g: Grade) => {
+    if (!queue || queue.length === 0) return;
+    const current = queue[0];
+    const updated = applyGrade(current, g);
+    onUpdate(updated);
+
+    // Incoraggiamento quando si fanno progressi.
+    const justMemorized = isMemorized(updated) && !isMemorized(current);
+    if (justMemorized) {
+      const total = countMemorized(verses) + 1; // +1: questo è appena diventato memorizzato
+      setPraise(
+        milestoneMessage(total) ??
+          `🌟 Hai memorizzato «${current.reference}»! ${randomPraise()}`
+      );
+    } else if ((g === 'good' || g === 'easy') && updated.repetitions === 1) {
+      setPraise(`👏 Buon inizio con «${current.reference}»! ${randomPraise()}`);
+    }
+
+    Speech.stop();
+    setQueue((prev) => {
+      if (!prev) return prev;
+      const rest = prev.slice(1);
+      // Se non ricordato, lo rimetto in fondo per rivederlo nella sessione.
+      if (g === 'again') return [...rest, updated];
+      return rest;
+    });
+    setHelp('hidden');
+    setRevealed(false);
+  };
+
+  // Schermata iniziale del ripasso (sessione non avviata).
+  if (queue === null) {
+    return (
+      <ScrollView contentContainerStyle={styles.centerContent}>
+        {verses.length === 0 ? (
+          <View style={styles.emptyBox}>
+            <Text style={styles.bigEmoji}>📖</Text>
+            <Text style={styles.emptyTitle}>Nessun versetto ancora</Text>
+            <Text style={styles.emptyText}>
+              Vai su “Versetti” e aggiungi il primo passo che vuoi imparare a
+              memoria.
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.emptyBox}>
+            <Text style={styles.bigEmoji}>{dueCount > 0 ? '🔔' : '✅'}</Text>
+            <Text style={styles.emptyTitle}>
+              {dueCount > 0
+                ? `${dueCount} ${dueCount === 1 ? 'versetto' : 'versetti'} da ripassare`
+                : 'Tutto ripassato!'}
+            </Text>
+            <Text style={styles.emptyText}>
+              {dueCount > 0
+                ? 'Pronto per allenare la memoria?'
+                : 'Torna più tardi: i versetti riappariranno quando sarà ora di ripassarli.'}
+            </Text>
+            {dueCount > 0 && (
+              <Pressable style={styles.primaryBtn} onPress={startSession}>
+                <Text style={styles.primaryBtnText}>Inizia il ripasso</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+      </ScrollView>
+    );
+  }
+
+  // Sessione finita.
+  if (queue.length === 0) {
+    const memorized = countMemorized(verses);
+    return (
+      <ScrollView contentContainerStyle={styles.centerContent}>
+        <View style={styles.emptyBox}>
+          <Text style={styles.bigEmoji}>🎉</Text>
+          <Text style={styles.emptyTitle}>Ripasso completato</Text>
+          <Text style={styles.emptyText}>Ottimo lavoro. {randomPraise()}</Text>
+          {memorized > 0 && (
+            <Text style={styles.emptyText}>
+              Hai già memorizzato {memorized}{' '}
+              {memorized === 1 ? 'versetto' : 'versetti'}. 🙌
+            </Text>
+          )}
+          <Pressable style={styles.primaryBtn} onPress={() => setQueue(null)}>
+            <Text style={styles.primaryBtnText}>Torna all'inizio</Text>
+          </Pressable>
+        </View>
+      </ScrollView>
+    );
+  }
+
+  const current = queue[0];
+  let shownText = current.text;
+  if (!revealed) {
+    if (help === 'firstLetters') shownText = toFirstLetters(current.text);
+    else if (help === 'fillGaps') shownText = toFillGaps(current.text);
+    else shownText = '';
+  }
+
+  return (
+    <ScrollView contentContainerStyle={styles.reviewScroll}>
+      {praise && (
+        <Pressable style={styles.praiseBanner} onPress={() => setPraise(null)}>
+          <Text style={styles.praiseBannerText}>{praise}</Text>
+        </Pressable>
+      )}
+      <Text style={styles.queueInfo}>Restano {queue.length}</Text>
+
+      <View style={styles.card}>
+        <Text style={styles.reference}>{current.reference}</Text>
+
+        <View style={styles.verseTextBox}>
+          {revealed || help !== 'hidden' ? (
+            <Text style={styles.verseText}>{shownText}</Text>
+          ) : (
+            <Text style={styles.verseHidden}>
+              Prova a recitarlo a memoria, poi mostra il testo.
+            </Text>
+          )}
+        </View>
+
+        {/* Aiuti */}
+        {!revealed && (
+          <View style={styles.helpRow}>
+            <HelpChip label="Nascosto" active={help === 'hidden'} onPress={() => setHelp('hidden')} />
+            <HelpChip label="Prime lettere" active={help === 'firstLetters'} onPress={() => setHelp('firstLetters')} />
+            <HelpChip label="Riempi spazi" active={help === 'fillGaps'} onPress={() => setHelp('fillGaps')} />
+          </View>
+        )}
+
+        <View style={styles.actionRow}>
+          <Pressable
+            style={styles.secondaryBtn}
+            onPress={() => Speech.speak(current.text, { language: 'it-IT', rate: 0.92 })}
+          >
+            <Text style={styles.secondaryBtnText}>🔊 Ascolta</Text>
+          </Pressable>
+          {!revealed && (
+            <Pressable style={styles.secondaryBtn} onPress={() => setRevealed(true)}>
+              <Text style={styles.secondaryBtnText}>👁 Mostra testo</Text>
+            </Pressable>
+          )}
+        </View>
+      </View>
+
+      {/* Valutazione (solo dopo aver mostrato il testo) */}
+      {revealed && (
+        <View style={styles.gradeBox}>
+          <Text style={styles.gradeTitle}>Quanto l'hai ricordato?</Text>
+          <View style={styles.gradeRow}>
+            <GradeBtn color={colors.again} label="Da rivedere" sub={previewInterval(current, 'again')} onPress={() => grade('again')} />
+            <GradeBtn color={colors.hard} label="Difficile" sub={previewInterval(current, 'hard')} onPress={() => grade('hard')} />
+          </View>
+          <View style={styles.gradeRow}>
+            <GradeBtn color={colors.good} label="Bene" sub={previewInterval(current, 'good')} onPress={() => grade('good')} />
+            <GradeBtn color={colors.easy} label="Facile" sub={previewInterval(current, 'easy')} onPress={() => grade('easy')} />
+          </View>
+        </View>
+      )}
+
+      <Pressable style={styles.quitBtn} onPress={() => { Speech.stop(); setQueue(null); }}>
+        <Text style={styles.quitBtnText}>Termina sessione</Text>
+      </Pressable>
+    </ScrollView>
+  );
+}
+
+function HelpChip({ label, active, onPress }: { label: string; active: boolean; onPress: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <Pressable style={[styles.chip, active && styles.chipActive]} onPress={onPress}>
+      <Text style={[styles.chipText, active && styles.chipTextActive]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function GradeBtn({ color, label, sub, onPress }: { color: string; label: string; sub: string; onPress: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <Pressable style={[styles.gradeBtn, { backgroundColor: color }]} onPress={onPress}>
+      <Text style={styles.gradeBtnLabel}>{label}</Text>
+      <Text style={styles.gradeBtnSub}>{sub}</Text>
+    </Pressable>
+  );
+}
+
+/* ----------------------------- VERSETTI ----------------------------- */
+
+function VersesScreen({
+  verses,
+  onSave,
+  onDelete,
+}: {
+  verses: Verse[];
+  onSave: (v: Verse) => void;
+  onDelete: (id: string) => void;
+}) {
+  const { styles, colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const [modal, setModal] = useState(false);
+  const [editing, setEditing] = useState<Verse | null>(null);
+  const [reference, setReference] = useState('');
+  const [text, setText] = useState('');
+  const [sortBy, setSortBy] = useState<'recente' | 'riferimento'>('recente');
+
+  const openNew = () => {
+    setEditing(null);
+    setReference('');
+    setText('');
+    setModal(true);
+  };
+
+  const openEdit = (v: Verse) => {
+    setEditing(v);
+    setReference(v.reference);
+    setText(v.text);
+    setModal(true);
+  };
+
+  const save = () => {
+    if (!reference.trim() || !text.trim()) {
+      Alert.alert('Campi mancanti', 'Inserisci sia il riferimento sia il testo.');
+      return;
+    }
+    if (editing) {
+      // Modifica: conserva id, data di creazione e stato del ripasso.
+      onSave({ ...editing, reference: reference.trim(), text: text.trim() });
+    } else {
+      onSave(createVerse(reference, text));
+    }
+    setReference('');
+    setText('');
+    setEditing(null);
+    setModal(false);
+  };
+
+  const confirmDelete = (v: Verse) => {
+    Alert.alert('Eliminare?', `Vuoi eliminare "${v.reference}"?`, [
+      { text: 'Annulla', style: 'cancel' },
+      { text: 'Elimina', style: 'destructive', onPress: () => onDelete(v.id) },
+    ]);
+  };
+
+  const sorted = useMemo(() => {
+    const list = [...verses];
+    if (sortBy === 'riferimento') return list.sort(compareByReference);
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  }, [verses, sortBy]);
+
+  return (
+    <View style={{ flex: 1 }}>
+      {verses.length > 0 && (
+        <View style={styles.sortBar}>
+          <Text style={styles.sortBarLabel}>Ordina:</Text>
+          <OptionBtn
+            label="Più recenti"
+            active={sortBy === 'recente'}
+            onPress={() => setSortBy('recente')}
+          />
+          <OptionBtn
+            label="Per riferimento"
+            active={sortBy === 'riferimento'}
+            onPress={() => setSortBy('riferimento')}
+          />
+        </View>
+      )}
+      <ScrollView contentContainerStyle={styles.listScroll}>
+        {sorted.length === 0 && (
+          <Text style={styles.emptyText}>
+            Nessun versetto. Tocca “＋ Aggiungi versetto” per iniziare.
+          </Text>
+        )}
+        {sorted.map((v) => (
+          <Pressable
+            key={v.id}
+            style={styles.verseRow}
+            onPress={() => openEdit(v)}
+            onLongPress={() => confirmDelete(v)}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={styles.verseRowRef}>{v.reference}</Text>
+              <Text style={styles.verseRowText} numberOfLines={2}>{v.text}</Text>
+              <Text style={styles.verseRowMeta}>{statusLabel(v)}</Text>
+            </View>
+            <Pressable hitSlop={10} onPress={() => confirmDelete(v)}>
+              <Text style={styles.deleteX}>✕</Text>
+            </Pressable>
+          </Pressable>
+        ))}
+        <View style={{ height: 100 + insets.bottom }} />
+      </ScrollView>
+
+      <Pressable style={[styles.fab, { bottom: insets.bottom + 18 }]} onPress={openNew}>
+        <Text style={styles.fabText}>＋ Aggiungi versetto</Text>
+      </Pressable>
+
+      <Modal visible={modal} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setModal(false)}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalWrap}
+        >
+          <View style={styles.modalCard}>
+            <ScrollView
+              style={styles.modalScroll}
+              contentContainerStyle={styles.modalScrollContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              <Text style={styles.modalTitle}>{editing ? 'Modifica versetto' : 'Nuovo versetto'}</Text>
+              <Text style={styles.inputLabel}>Riferimento</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="es. Giovanni 3:16"
+                placeholderTextColor={colors.textDim}
+                value={reference}
+                onChangeText={setReference}
+              />
+              <Text style={styles.inputLabel}>Testo del versetto</Text>
+              <TextInput
+                style={[styles.input, styles.inputMultiline]}
+                placeholder="Scrivi qui il testo da memorizzare…"
+                placeholderTextColor={colors.textDim}
+                value={text}
+                onChangeText={setText}
+                multiline
+              />
+            </ScrollView>
+            <View style={styles.modalBtns}>
+              <Pressable style={styles.modalCancel} onPress={() => setModal(false)}>
+                <Text style={styles.modalCancelText}>Annulla</Text>
+              </Pressable>
+              <Pressable style={styles.modalSave} onPress={save}>
+                <Text style={styles.modalSaveText}>Salva</Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+    </View>
+  );
+}
+
+function statusLabel(v: Verse): string {
+  if (v.lastReviewedAt === null) return '🆕 Mai ripassato';
+  const now = Date.now();
+  if (v.dueAt <= now) return '🔔 Da ripassare';
+  const days = Math.ceil((v.dueAt - now) / (24 * 60 * 60 * 1000));
+  return days <= 1 ? '⏳ Prossimo ripasso: domani' : `⏳ Prossimo ripasso tra ${days} giorni`;
+}
+
+/* ----------------------------- PROGRESSI ----------------------------- */
+
+function StatsScreen({ verses }: { verses: Verse[] }) {
+  const { styles, colors } = useTheme();
+  const now = Date.now();
+  const due = verses.filter((v) => v.dueAt <= now).length;
+  const learned = verses.filter((v) => v.repetitions >= 3).length;
+  const inProgress = verses.filter((v) => v.lastReviewedAt !== null && v.repetitions < 3).length;
+  const fresh = verses.filter((v) => v.lastReviewedAt === null).length;
+
+  return (
+    <ScrollView contentContainerStyle={styles.statsScroll}>
+      <StatCard big value={verses.length} label="Versetti in totale" />
+      <View style={styles.statGrid}>
+        <StatCard value={due} label="Da ripassare ora" color={colors.again} />
+        <StatCard value={fresh} label="Nuovi" color={colors.easy} />
+        <StatCard value={inProgress} label="In apprendimento" color={colors.hard} />
+        <StatCard value={learned} label="Memorizzati" color={colors.good} />
+      </View>
+      <Text style={styles.statsHint}>
+        Un versetto è considerato “memorizzato” dopo 3 ripassi riusciti di fila.
+        Gli intervalli si allungano da soli man mano che lo ricordi: è la
+        ripetizione spaziata che fissa il testo nella memoria a lungo termine.
+      </Text>
+    </ScrollView>
+  );
+}
+
+function StatCard({ value, label, color, big }: { value: number; label: string; color?: string; big?: boolean }) {
+  const { styles } = useTheme();
+  return (
+    <View style={[styles.statCard, big && styles.statCardBig]}>
+      <Text style={[styles.statValue, color ? { color } : null]}>{value}</Text>
+      <Text style={styles.statLabel}>{label}</Text>
+    </View>
+  );
+}
+
+/* ----------------------------- IMPOSTAZIONI ----------------------------- */
+
+function SettingsScreen({
+  verses,
+  onImportVerses,
+}: {
+  verses: Verse[];
+  onImportVerses: (imported: Verse[], mode: 'merge' | 'replace') => void;
+}) {
+  const { styles, colors, themeName, setThemeName, textScale, setTextScale } = useTheme();
+  const [guide, setGuide] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [reminder, setReminder] = useState<ReminderSettings>({
+    enabled: false,
+    hour: 8,
+    minute: 0,
+  });
+
+  // Carica le impostazioni del promemoria all'apertura.
+  useEffect(() => {
+    loadReminder().then(setReminder);
+  }, []);
+
+  const formatTime = (h: number, m: number) =>
+    `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
+
+  const persistReminder = (next: ReminderSettings) => {
+    setReminder(next);
+    saveReminder(next);
+  };
+
+  const toggleReminder = async (value: boolean) => {
+    if (value) {
+      const ok = await requestPermission();
+      if (!ok) {
+        Alert.alert(
+          'Permesso necessario',
+          'Per ricevere il promemoria devi consentire le notifiche all’app nelle impostazioni del telefono.'
+        );
+        return;
+      }
+      await scheduleDailyReminder(reminder.hour, reminder.minute);
+      persistReminder({ ...reminder, enabled: true });
+    } else {
+      await cancelReminder();
+      persistReminder({ ...reminder, enabled: false });
+    }
+  };
+
+  const changeReminderTime = () => {
+    const value = new Date();
+    value.setHours(reminder.hour, reminder.minute, 0, 0);
+    DateTimePickerAndroid.open({
+      value,
+      mode: 'time',
+      is24Hour: true,
+      onChange: async (event, date) => {
+        if (event.type !== 'set' || !date) return;
+        const next = { ...reminder, hour: date.getHours(), minute: date.getMinutes() };
+        if (next.enabled) await scheduleDailyReminder(next.hour, next.minute);
+        persistReminder(next);
+      },
+    });
+  };
+
+  const doExport = async () => {
+    if (verses.length === 0) {
+      Alert.alert('Niente da esportare', 'Non hai ancora versetti da salvare.');
+      return;
+    }
+    try {
+      setBusy(true);
+      await exportVerses(verses);
+    } catch (e: any) {
+      Alert.alert('Errore', e?.message ?? 'Esportazione non riuscita.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doImport = async () => {
+    try {
+      setBusy(true);
+      const imported = await importVerses();
+      if (!imported) return; // annullato dall'utente
+      Alert.alert(
+        'Importare versetti',
+        `Trovati ${imported.length} versetti nel file. Come vuoi procedere?`,
+        [
+          { text: 'Annulla', style: 'cancel' },
+          {
+            text: 'Unisci ai miei',
+            onPress: () => {
+              onImportVerses(imported, 'merge');
+              Alert.alert('Fatto', 'Versetti importati e uniti ai tuoi.');
+            },
+          },
+          {
+            text: 'Sostituisci tutto',
+            style: 'destructive',
+            onPress: () => {
+              onImportVerses(imported, 'replace');
+              Alert.alert('Fatto', 'I versetti sono stati sostituiti.');
+            },
+          },
+        ]
+      );
+    } catch (e: any) {
+      Alert.alert('Errore', e?.message ?? 'Importazione non riuscita.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ScrollView contentContainerStyle={styles.settingsScroll}>
+      {/* Guida */}
+      <View style={styles.settingsSection}>
+        <Text style={styles.settingsSectionTitle}>Guida</Text>
+        <Text style={styles.settingsSectionText}>
+          Non sai da dove iniziare? Apri la guida con spiegazioni passo passo.
+        </Text>
+        <Pressable style={styles.settingsBtn} onPress={() => setGuide(true)}>
+          <Text style={styles.settingsBtnText}>📖 Come usare l'app</Text>
+        </Pressable>
+      </View>
+
+      {/* Promemoria del ripasso (solo nell'app vera, non nel browser) */}
+      {reminderSupported && (
+      <View style={styles.settingsSection}>
+        <Text style={styles.settingsSectionTitle}>Promemoria del ripasso</Text>
+        <Text style={styles.settingsSectionText}>
+          Ricevi ogni giorno una notifica che ti ricorda di ripassare le scritture.
+        </Text>
+        <View style={styles.reminderRow}>
+          <Text style={styles.reminderRowText}>Promemoria giornaliero</Text>
+          <Switch
+            value={reminder.enabled}
+            onValueChange={toggleReminder}
+            trackColor={{ true: colors.primary }}
+          />
+        </View>
+        {reminder.enabled && (
+          <Pressable style={styles.settingsBtn} onPress={changeReminderTime}>
+            <Text style={styles.settingsBtnText}>
+              🕐 Ogni giorno alle {formatTime(reminder.hour, reminder.minute)} — Cambia orario
+            </Text>
+          </Pressable>
+        )}
+      </View>
+      )}
+
+      {/* Tema */}
+      <View style={styles.settingsSection}>
+        <Text style={styles.settingsSectionTitle}>Tema</Text>
+        <Text style={styles.settingsSectionText}>Scegli i colori che preferisci.</Text>
+        <View style={styles.optionRow}>
+          {themeOrder.map((name) => (
+            <OptionBtn
+              key={name}
+              label={themeLabels[name]}
+              active={themeName === name}
+              onPress={() => setThemeName(name as ThemeName)}
+            />
+          ))}
+        </View>
+      </View>
+
+      {/* Dimensione testo */}
+      <View style={styles.settingsSection}>
+        <Text style={styles.settingsSectionTitle}>Dimensione testo</Text>
+        <Text style={styles.settingsSectionText}>Ingrandisci il testo per leggere meglio.</Text>
+        <View style={styles.optionRow}>
+          {textScaleOrder.map((name) => (
+            <OptionBtn
+              key={name}
+              label={textScaleLabels[name]}
+              active={textScale === name}
+              onPress={() => setTextScale(name as TextScaleName)}
+            />
+          ))}
+        </View>
+      </View>
+
+      {/* Backup */}
+      <View style={styles.settingsSection}>
+        <Text style={styles.settingsSectionTitle}>Backup dei dati</Text>
+        <Text style={styles.settingsSectionText}>
+          Salva i tuoi versetti in un file (per sicurezza o per spostarli su un
+          altro telefono) e reimportali quando vuoi.
+        </Text>
+        <Pressable
+          style={[styles.settingsBtn, styles.settingsBtnPrimary]}
+          onPress={doExport}
+          disabled={busy}
+        >
+          <Text style={styles.settingsBtnPrimaryText}>⬆️ Esporta dati</Text>
+        </Pressable>
+        <Pressable style={styles.settingsBtn} onPress={doImport} disabled={busy}>
+          <Text style={styles.settingsBtnText}>⬇️ Importa dati</Text>
+        </Pressable>
+      </View>
+
+      <Text style={styles.versionText}>
+        Memorizza le Scritture — Versione {Constants.expoConfig?.version ?? ''}
+      </Text>
+
+      <GuideModal visible={guide} onClose={() => setGuide(false)} />
+    </ScrollView>
+  );
+}
+
+function OptionBtn({ label, active, onPress }: { label: string; active: boolean; onPress: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <Pressable style={[styles.optionBtn, active && styles.optionBtnActive]} onPress={onPress}>
+      <Text style={[styles.optionBtnText, active && styles.optionBtnTextActive]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/* ----------------------------- GUIDA ----------------------------- */
+
+function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const { styles, colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      <View style={[styles.guideContainer, { paddingTop: insets.top }]}>
+        <ScrollView contentContainerStyle={styles.guideScroll}>
+          <Text style={styles.guideTitle}>Come usare l'app</Text>
+          <Text style={styles.guideP}>
+            Questa app ti aiuta a imparare a memoria i versetti usando la
+            “ripetizione spaziata”: ti ripropone ogni versetto al momento giusto,
+            allungando le pause man mano che lo ricordi.
+          </Text>
+
+          <Text style={styles.guideH}>1. Aggiungere un versetto</Text>
+          <Text style={styles.guideP}>
+            Vai su “Versetti” e tocca “＋ Aggiungi versetto”. Scrivi il
+            riferimento (es. Giovanni 3:16) e il testo, poi tocca “Salva”.
+          </Text>
+
+          <Text style={styles.guideH}>2. Modificare o eliminare</Text>
+          <Text style={styles.guideP}>
+            Tocca un versetto nell'elenco per modificarne il testo. Per
+            eliminarlo, tocca la ✕ a destra oppure tieni premuto sul versetto.
+          </Text>
+
+          <Text style={styles.guideH}>3. Ripassare</Text>
+          <Text style={styles.guideP}>
+            Vai su “Ripasso” e tocca “Inizia il ripasso”. Prova a recitare il
+            versetto a memoria, poi tocca “👁 Mostra testo” per controllare. Puoi
+            anche toccare “🔊 Ascolta” per sentirlo letto ad alta voce.
+          </Text>
+
+          <Text style={styles.guideH}>4. Gli aiuti</Text>
+          <Text style={styles.guideP}>
+            Prima di mostrare il testo puoi usare un aiuto: “Prime lettere”
+            mostra solo l'iniziale di ogni parola; “Riempi spazi” nasconde alcune
+            parole. “Nascosto” non mostra nulla.
+          </Text>
+
+          <Text style={styles.guideH}>5. Valutare il ricordo</Text>
+          <Text style={styles.guideP}>
+            Dopo aver visto il testo, dì quanto l'hai ricordato: “Da rivedere”,
+            “Difficile”, “Bene” o “Facile”. In base alla tua risposta l'app
+            decide quando riproportelo. Sotto ogni pulsante vedi tra quanto tempo
+            tornerà.
+          </Text>
+
+          <Text style={styles.guideH}>6. I progressi</Text>
+          <Text style={styles.guideP}>
+            Nella scheda “Progressi” vedi quanti versetti hai in tutto, quanti
+            sono da ripassare e quanti sono già memorizzati. Un versetto è
+            “memorizzato” dopo 3 ripassi riusciti di fila.
+          </Text>
+
+          <Text style={styles.guideH}>7. Temi e dimensione del testo</Text>
+          <Text style={styles.guideP}>
+            In “Impostazioni” puoi cambiare i colori (tema) e ingrandire il
+            testo per leggerlo più comodamente.
+          </Text>
+
+          <Text style={styles.guideH}>8. Backup (salvataggio dei dati)</Text>
+          <Text style={styles.guideP}>
+            Sempre in “Impostazioni”, “Esporta dati” crea un file con i tuoi
+            versetti che puoi salvare o inviarti (Drive, WhatsApp, email).
+            “Importa dati” ti permette di ricaricarli, ad esempio su un nuovo
+            telefono.
+          </Text>
+
+          <Text style={styles.guideH}>📞 Hai bisogno di aiuto?</Text>
+          <Text style={styles.guideP}>
+            Se riscontri dei problemi nell'uso dell'App o vorresti fossero
+            aggiunte delle funzionalità puoi mandarmi un messaggio su WhatsApp a
+            questo numero{' '}
+            <Text
+              style={{ color: colors.primary, fontWeight: '700', textDecorationLine: 'underline' }}
+              onPress={() => Linking.openURL('https://wa.me/393289696744')}
+            >
+              3289696744
+            </Text>{' '}
+            sarà un piacere soddisfare le tue esigenze!
+          </Text>
+
+          <Pressable style={[styles.guideClose, { marginBottom: insets.bottom }]} onPress={onClose}>
+            <Text style={styles.guideCloseText}>Ho capito</Text>
+          </Pressable>
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}

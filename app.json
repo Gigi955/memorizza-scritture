@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "Memorizza le Scritture",
+    "slug": "memorizza-scritture",
+    "version": "1.1.4",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0f1419",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.giuseppecobuccio.memorizzascritture",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#0f1419",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "themeColor": "#0f1419",
+      "backgroundColor": "#0f1419",
+      "display": "standalone"
+    },
+    "plugins": [
+      "expo-sharing",
+      "expo-notifications",
+      "@react-native-community/datetimepicker"
+    ],
+    "experiments": {
+      "baseUrl": "/memorizza-scritture"
+    }
+  }
+}
