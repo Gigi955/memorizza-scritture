@@ -1,0 +1,30 @@
+{
+  "name": "Memorizza le Scritture",
+  "short_name": "Scritture",
+  "start_url": "/memorizza-scritture/",
+  "scope": "/memorizza-scritture/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f1419",
+  "theme_color": "#0f1419",
+  "icons": [
+    {
+      "src": "/memorizza-scritture/icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/memorizza-scritture/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/memorizza-scritture/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
