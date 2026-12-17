@@ -29,7 +29,7 @@ import {
   randomPraise,
 } from './src/encouragement';
 import { toFillGaps, toFirstLetters } from './src/hints';
-import { compareByReference } from './src/reference';
+import { compareByBibleOrder, compareByReference } from './src/reference';
 import {
   cancelReminder,
   ensureAndroidChannel,
@@ -404,7 +404,7 @@ function VersesScreen({
   const [editing, setEditing] = useState<Verse | null>(null);
   const [reference, setReference] = useState('');
   const [text, setText] = useState('');
-  const [sortBy, setSortBy] = useState<'recente' | 'riferimento'>('recente');
+  const [sortBy, setSortBy] = useState<'recente' | 'riferimento' | 'biblico'>('recente');
 
   const openNew = () => {
     setEditing(null);
@@ -447,6 +447,7 @@ function VersesScreen({
   const sorted = useMemo(() => {
     const list = [...verses];
     if (sortBy === 'riferimento') return list.sort(compareByReference);
+    if (sortBy === 'biblico') return list.sort(compareByBibleOrder);
     return list.sort((a, b) => b.createdAt - a.createdAt);
   }, [verses, sortBy]);
 
@@ -461,7 +462,12 @@ function VersesScreen({
             onPress={() => setSortBy('recente')}
           />
           <OptionBtn
-            label="Per riferimento"
+            label="Ordine biblico"
+            active={sortBy === 'biblico'}
+            onPress={() => setSortBy('biblico')}
+          />
+          <OptionBtn
+            label="Alfabetico"
             active={sortBy === 'riferimento'}
             onPress={() => setSortBy('riferimento')}
           />
