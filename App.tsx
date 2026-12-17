@@ -825,6 +825,9 @@ function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => voi
       <View style={[styles.guideContainer, { paddingTop: insets.top }]}>
         <ScrollView contentContainerStyle={styles.guideScroll}>
           <Text style={styles.guideTitle}>Come usare l'app</Text>
+          <Text style={[styles.guideP, { color: colors.textDim, marginTop: -4 }]}>
+            Versione {Constants.expoConfig?.version ?? ''}
+          </Text>
           <Text style={styles.guideP}>
             Questa app ti aiuta a imparare a memoria i versetti usando la
             “ripetizione spaziata”: ti ripropone ogni versetto al momento giusto,
@@ -841,6 +844,8 @@ function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => voi
           <Text style={styles.guideP}>
             Tocca un versetto nell'elenco per modificarne il testo. Per
             eliminarlo, tocca la ✕ a destra oppure tieni premuto sul versetto.
+            In alto puoi ordinare l'elenco: “Più recenti”, “Ordine biblico”
+            (da Genesi a Rivelazione, per capitolo e versetto) o “Alfabetico”.
           </Text>
 
           <Text style={styles.guideH}>3. Ripassare</Text>
