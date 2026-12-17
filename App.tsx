@@ -405,6 +405,7 @@ function VersesScreen({
   const [reference, setReference] = useState('');
   const [text, setText] = useState('');
   const [sortBy, setSortBy] = useState<'recente' | 'riferimento' | 'biblico'>('recente');
+  const [query, setQuery] = useState('');
 
   const openNew = () => {
     setEditing(null);
@@ -451,6 +452,18 @@ function VersesScreen({
     return list.sort((a, b) => b.createdAt - a.createdAt);
   }, [verses, sortBy]);
 
+  // Ricerca: ogni parola cercata deve comparire nel riferimento o nel testo
+  // (senza distinguere maiuscole/minuscole e lettere accentate).
+  const searchKey = normalizeSearch(query);
+  const shown = useMemo(() => {
+    const words = searchKey.split(/\s+/).filter(Boolean);
+    if (words.length === 0) return sorted;
+    return sorted.filter((v) => {
+      const hay = normalizeSearch(`${v.reference} ${v.text}`);
+      return words.every((w) => hay.includes(w));
+    });
+  }, [sorted, searchKey]);
+
   return (
     <View style={{ flex: 1 }}>
       {verses.length > 0 && (
@@ -473,13 +486,39 @@ function VersesScreen({
           />
         </View>
       )}
-      <ScrollView contentContainerStyle={styles.listScroll}>
-        {sorted.length === 0 && (
+      {verses.length > 0 && (
+        <View style={styles.searchBar}>
+          <Text style={styles.searchIcon}>🔍</Text>
+          <TextInput
+            style={styles.searchInput}
+            placeholder="Cerca nei versetti…"
+            placeholderTextColor={colors.textDim}
+            value={query}
+            onChangeText={setQuery}
+            autoCorrect={false}
+            returnKeyType="search"
+          />
+          {query.length > 0 && (
+            <Pressable hitSlop={10} onPress={() => setQuery('')}>
+              <Text style={styles.deleteX}>✕</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+      <ScrollView contentContainerStyle={styles.listScroll} keyboardShouldPersistTaps="handled">
+        {verses.length === 0 && (
           <Text style={styles.emptyText}>
             Nessun versetto. Tocca “＋ Aggiungi versetto” per iniziare.
           </Text>
         )}
-        {sorted.map((v) => (
+        {verses.length > 0 && searchKey !== '' && (
+          <Text style={styles.searchCount}>
+            {shown.length === 0
+              ? `Nessun versetto trovato per “${query.trim()}”.`
+              : `${shown.length} ${shown.length === 1 ? 'versetto trovato' : 'versetti trovati'}`}
+          </Text>
+        )}
+        {shown.map((v) => (
           <Pressable
             key={v.id}
             style={styles.verseRow}
@@ -815,6 +854,11 @@ function OptionBtn({ label, active, onPress }: { label: string; active: boolean;
   );
 }
 
+// Testo semplificato per la ricerca: minuscolo e senza accenti.
+function normalizeSearch(s: string): string {
+  return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+}
+
 /* ----------------------------- GUIDA ----------------------------- */
 
 function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
@@ -846,6 +890,8 @@ function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => voi
             eliminarlo, tocca la ✕ a destra oppure tieni premuto sul versetto.
             In alto puoi ordinare l'elenco: “Più recenti”, “Ordine biblico”
             (da Genesi a Rivelazione, per capitolo e versetto) o “Alfabetico”.
+            Con la casella “🔍 Cerca nei versetti” trovi un versetto scrivendo
+            una parola del testo o del riferimento.
           </Text>
 
           <Text style={styles.guideH}>3. Ripassare</Text>
