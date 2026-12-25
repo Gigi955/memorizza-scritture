@@ -2,8 +2,10 @@
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
+import { Platform } from 'react-native';
 
 import { Verse } from './types';
+import { looksLikeVerse, normalizeVerse } from './verse';
 
 const BACKUP_VERSION = 1;
 
@@ -21,9 +23,32 @@ export async function exportVerses(verses: Verse[]): Promise<void> {
 
   const d = new Date();
   const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const file = new File(Paths.cache, `versetti-backup-${stamp}.json`);
+  await shareJsonFile(`versetti-backup-${stamp}.json`, payload);
+}
 
-  // Sovrascrive un eventuale backup dello stesso giorno.
+// Nel browser non c'è il foglio di condivisione: il file viene scaricato.
+function downloadInBrowser(name: string, content: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // Lascia al browser il tempo di avviare il download.
+  setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+}
+
+// Consegna un file JSON all'utente: download nel browser, condivisione sul telefono.
+export async function shareJsonFile(name: string, payload: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    downloadInBrowser(name, payload);
+    return;
+  }
+
+  const file = new File(Paths.cache, name);
+
+  // Sovrascrive un eventuale file con lo stesso nome.
   try {
     if (file.exists) file.delete();
   } catch {
@@ -44,45 +69,23 @@ export async function exportVerses(verses: Verse[]): Promise<void> {
   });
 }
 
-// Controlla che un oggetto abbia la forma minima di un versetto.
-function looksLikeVerse(v: any): boolean {
-  return (
-    v &&
-    typeof v === 'object' &&
-    typeof v.reference === 'string' &&
-    typeof v.text === 'string'
-  );
-}
-
-// Riempie i campi mancanti con valori sicuri (in caso di backup vecchi/parziali).
-function normalizeVerse(v: any): Verse {
-  const now = Date.now();
-  return {
-    id: typeof v.id === 'string' && v.id ? v.id : `${now}-${Math.random().toString(36).slice(2, 8)}`,
-    reference: String(v.reference).trim(),
-    text: String(v.text).trim(),
-    createdAt: typeof v.createdAt === 'number' ? v.createdAt : now,
-    repetitions: typeof v.repetitions === 'number' ? v.repetitions : 0,
-    interval: typeof v.interval === 'number' ? v.interval : 0,
-    easeFactor: typeof v.easeFactor === 'number' ? v.easeFactor : 2.5,
-    dueAt: typeof v.dueAt === 'number' ? v.dueAt : now,
-    lastReviewedAt: typeof v.lastReviewedAt === 'number' ? v.lastReviewedAt : null,
-  };
-}
-
 // Fa scegliere un file all'utente e ne estrae i versetti validi.
 // Ritorna null se l'utente annulla. Lancia un errore se il file non è valido.
 export async function importVerses(): Promise<Verse[] | null> {
   const res = await DocumentPicker.getDocumentAsync({
     type: '*/*',
     copyToCacheDirectory: true,
+    base64: false,
   });
 
   if (res.canceled || !res.assets || res.assets.length === 0) return null;
 
   const asset = res.assets[0];
-  const file = new File(asset.uri);
-  const content = await file.text();
+  // Nel browser il file scelto è già disponibile in asset.file.
+  const content =
+    Platform.OS === 'web' && asset.file
+      ? await asset.file.text()
+      : await new File(asset.uri).text();
 
   let data: any;
   try {
