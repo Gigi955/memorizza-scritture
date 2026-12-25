@@ -3,7 +3,6 @@ import { StatusBar } from 'expo-status-bar';
 import * as Speech from 'expo-speech';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -21,7 +20,8 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 
-import { exportVerses, importVerses } from './src/backup';
+import { exportVerses, importVerses, shareJsonFile } from './src/backup';
+import { DialogHost, showDialog } from './src/dialog';
 import {
   countMemorized,
   isMemorized,
@@ -56,6 +56,7 @@ import {
 } from './src/theme';
 import { ThemeProvider, useTheme } from './src/ThemeContext';
 import { Grade, HelpMode, Verse } from './src/types';
+import { useNow } from './src/useNow';
 
 type Tab = 'review' | 'verses' | 'stats' | 'settings';
 
@@ -65,6 +66,7 @@ export default function App() {
     <SafeAreaProvider>
       <ThemeProvider>
         <Root />
+        <DialogHost />
       </ThemeProvider>
     </SafeAreaProvider>
   );
@@ -75,16 +77,50 @@ function Root() {
   const insets = useSafeAreaInsets();
 
   const [verses, setVerses] = useState<Verse[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [tab, setTab] = useState<Tab>('review');
+  const now = useNow();
+  const loaded = loadState === 'ready';
 
-  // Carica i versetti all'avvio.
-  useEffect(() => {
-    loadVerses().then((v) => {
-      setVerses(v);
-      setLoaded(true);
-    });
+  // Carica i versetti. Se la lettura non riesce non si passa a "ready", così
+  // il salvataggio automatico non può sovrascrivere i dati esistenti.
+  const load = useCallback(async () => {
+    setLoadState('loading');
+    const result = await loadVerses();
+    if (result.status === 'error') {
+      setLoadState('error');
+      return;
+    }
+    setVerses(result.verses);
+    setLoadState('ready');
+    if (result.status === 'damaged') {
+      const { raw } = result;
+      const n = result.verses.length;
+      showDialog(
+        'Dati danneggiati',
+        `Una parte dei versetti salvati non è leggibile. ${
+          n === 0
+            ? 'Non è stato possibile recuperarne nessuno.'
+            : `Versetti recuperati: ${n}.`
+        } Una copia dei dati originali è stata conservata: puoi salvarla in un file, oppure importare un tuo backup dalle Impostazioni.`,
+        [
+          { text: 'Chiudi', style: 'cancel' },
+          {
+            text: 'Salva la copia',
+            onPress: () => {
+              shareJsonFile('versetti-danneggiati.json', raw).catch((e: any) =>
+                showDialog('Errore', e?.message ?? 'Salvataggio non riuscito.')
+              );
+            },
+          },
+        ]
+      );
+    }
   }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
 
   // Prepara il canale delle notifiche e, quando l'utente tocca il promemoria,
   // apre direttamente la schermata del ripasso.
@@ -131,12 +167,29 @@ function Root() {
       </View>
 
       <View style={styles.body}>
-        {tab === 'review' && <ReviewScreen verses={verses} onUpdate={upsertVerse} />}
-        {tab === 'verses' && (
+        {loadState === 'error' && (
+          <ScrollView contentContainerStyle={styles.centerContent}>
+            <View style={styles.emptyBox}>
+              <Text style={styles.bigEmoji}>⚠️</Text>
+              <Text style={styles.emptyTitle}>Non riesco a leggere i versetti</Text>
+              <Text style={styles.emptyText}>
+                I dati salvati non sono stati modificati. Riprova; se il problema
+                resta, chiudi e riapri l'app.
+              </Text>
+              <Pressable style={styles.primaryBtn} onPress={load}>
+                <Text style={styles.primaryBtnText}>Riprova</Text>
+              </Pressable>
+            </View>
+          </ScrollView>
+        )}
+        {loaded && tab === 'review' && (
+          <ReviewScreen verses={verses} now={now} onUpdate={upsertVerse} />
+        )}
+        {loaded && tab === 'verses' && (
           <VersesScreen verses={verses} onSave={upsertVerse} onDelete={deleteVerse} />
         )}
-        {tab === 'stats' && <StatsScreen verses={verses} />}
-        {tab === 'settings' && (
+        {loaded && tab === 'stats' && <StatsScreen verses={verses} />}
+        {loaded && tab === 'settings' && (
           <SettingsScreen verses={verses} onImportVerses={importMerge} />
         )}
       </View>
@@ -175,9 +228,11 @@ function TabButton({
 
 function ReviewScreen({
   verses,
+  now,
   onUpdate,
 }: {
   verses: Verse[];
+  now: number;
   onUpdate: (v: Verse) => void;
 }) {
   const { styles, colors } = useTheme();
@@ -186,7 +241,7 @@ function ReviewScreen({
   const [revealed, setRevealed] = useState(false);
   const [praise, setPraise] = useState<string | null>(null);
 
-  const dueCount = useMemo(() => getDueVerses(verses).length, [verses]);
+  const dueCount = useMemo(() => getDueVerses(verses).length, [verses, now]);
 
   // Il messaggio di incoraggiamento sparisce da solo dopo qualche secondo.
   useEffect(() => {
@@ -423,7 +478,7 @@ function VersesScreen({
 
   const save = () => {
     if (!reference.trim() || !text.trim()) {
-      Alert.alert('Campi mancanti', 'Inserisci sia il riferimento sia il testo.');
+      showDialog('Campi mancanti', 'Inserisci sia il riferimento sia il testo.');
       return;
     }
     if (editing) {
@@ -439,7 +494,7 @@ function VersesScreen({
   };
 
   const confirmDelete = (v: Verse) => {
-    Alert.alert('Eliminare?', `Vuoi eliminare "${v.reference}"?`, [
+    showDialog('Eliminare?', `Vuoi eliminare "${v.reference}"?`, [
       { text: 'Annulla', style: 'cancel' },
       { text: 'Elimina', style: 'destructive', onPress: () => onDelete(v.id) },
     ]);
@@ -668,7 +723,7 @@ function SettingsScreen({
     if (value) {
       const ok = await requestPermission();
       if (!ok) {
-        Alert.alert(
+        showDialog(
           'Permesso necessario',
           'Per ricevere il promemoria devi consentire le notifiche all’app nelle impostazioni del telefono.'
         );
@@ -700,14 +755,14 @@ function SettingsScreen({
 
   const doExport = async () => {
     if (verses.length === 0) {
-      Alert.alert('Niente da esportare', 'Non hai ancora versetti da salvare.');
+      showDialog('Niente da esportare', 'Non hai ancora versetti da salvare.');
       return;
     }
     try {
       setBusy(true);
       await exportVerses(verses);
     } catch (e: any) {
-      Alert.alert('Errore', e?.message ?? 'Esportazione non riuscita.');
+      showDialog('Errore', e?.message ?? 'Esportazione non riuscita.');
     } finally {
       setBusy(false);
     }
@@ -718,7 +773,7 @@ function SettingsScreen({
       setBusy(true);
       const imported = await importVerses();
       if (!imported) return; // annullato dall'utente
-      Alert.alert(
+      showDialog(
         'Importare versetti',
         `Trovati ${imported.length} versetti nel file. Come vuoi procedere?`,
         [
@@ -727,7 +782,7 @@ function SettingsScreen({
             text: 'Unisci ai miei',
             onPress: () => {
               onImportVerses(imported, 'merge');
-              Alert.alert('Fatto', 'Versetti importati e uniti ai tuoi.');
+              showDialog('Fatto', 'Versetti importati e uniti ai tuoi.');
             },
           },
           {
@@ -735,13 +790,13 @@ function SettingsScreen({
             style: 'destructive',
             onPress: () => {
               onImportVerses(imported, 'replace');
-              Alert.alert('Fatto', 'I versetti sono stati sostituiti.');
+              showDialog('Fatto', 'I versetti sono stati sostituiti.');
             },
           },
         ]
       );
     } catch (e: any) {
-      Alert.alert('Errore', e?.message ?? 'Importazione non riuscita.');
+      showDialog('Errore', e?.message ?? 'Importazione non riuscita.');
     } finally {
       setBusy(false);
     }

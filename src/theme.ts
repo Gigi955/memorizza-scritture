@@ -314,6 +314,21 @@ export function makeStyles(c: Colors, fs: number) {
     modalSave: { flex: 1, paddingVertical: 14, borderRadius: radius, alignItems: 'center', backgroundColor: c.primary },
     modalSaveText: { color: c.onPrimary, fontWeight: '800', fontSize: f(15) },
 
+    // Finestra di avviso (solo web)
+    dialogWrap: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, backgroundColor: 'rgba(0,0,0,0.6)' },
+    dialogCard: {
+      width: '100%',
+      maxWidth: 420,
+      backgroundColor: c.surface,
+      borderRadius: radius,
+      padding: 22,
+      borderWidth: 1,
+      borderColor: c.border,
+    },
+    dialogTitle: { color: c.text, fontSize: f(18), fontWeight: '800' },
+    dialogText: { color: c.text, fontSize: f(15), lineHeight: f(22), marginTop: 10 },
+    dialogBtns: { gap: 10, marginTop: 20 },
+
     // Stats
     statsScroll: { padding: 18, gap: 14 },
     statGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
