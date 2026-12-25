@@ -26,3 +26,19 @@ export function normalizeVerse(v: any): Verse {
     lastReviewedAt: typeof v.lastReviewedAt === 'number' ? v.lastReviewedAt : null,
   };
 }
+
+// Unisce i versetti importati a quelli presenti. Per un versetto che c'è già si
+// tiene il testo del telefono e, tra i due, lo stato del ripasso più recente:
+// così un backup vecchio non fa perdere né correzioni né progressi.
+export function mergeVerses(current: Verse[], imported: Verse[]): Verse[] {
+  const map = new Map(current.map((v) => [v.id, v]));
+  for (const v of imported) {
+    const mine = map.get(v.id);
+    if (!mine) {
+      map.set(v.id, v);
+    } else if ((v.lastReviewedAt ?? 0) > (mine.lastReviewedAt ?? 0)) {
+      map.set(v.id, { ...v, reference: mine.reference, text: mine.text, createdAt: mine.createdAt });
+    }
+  }
+  return Array.from(map.values());
+}

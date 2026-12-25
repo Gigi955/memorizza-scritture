@@ -1,7 +1,7 @@
 import Constants from 'expo-constants';
 import { StatusBar } from 'expo-status-bar';
 import * as Speech from 'expo-speech';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Linking,
@@ -38,7 +38,8 @@ import {
   requestPermission,
   scheduleDailyReminder,
 } from './src/notifications';
-import { applyGrade, createVerse, getDueVerses, previewInterval } from './src/srs';
+import { normalizeSearch } from './src/search';
+import { applyGrade, createVerse, DAY_MS, getDueVerses, previewInterval } from './src/srs';
 import {
   loadReminder,
   loadVerses,
@@ -57,6 +58,7 @@ import {
 import { ThemeProvider, useTheme } from './src/ThemeContext';
 import { Grade, HelpMode, Verse } from './src/types';
 import { useNow } from './src/useNow';
+import { mergeVerses } from './src/verse';
 
 type Tab = 'review' | 'verses' | 'stats' | 'settings';
 
@@ -149,14 +151,9 @@ function Root() {
     setVerses((prev) => prev.filter((v) => v.id !== id));
   }, []);
 
-  // Import: unisce (aggiorna per id) oppure sostituisce tutto.
+  // Import: unisce ai versetti presenti oppure sostituisce tutto.
   const importMerge = useCallback((imported: Verse[], mode: 'merge' | 'replace') => {
-    setVerses((prev) => {
-      if (mode === 'replace') return imported;
-      const map = new Map(prev.map((v) => [v.id, v]));
-      for (const v of imported) map.set(v.id, v);
-      return Array.from(map.values());
-    });
+    setVerses((prev) => (mode === 'replace' ? imported : mergeVerses(prev, imported)));
   }, []);
 
   return (
@@ -182,8 +179,16 @@ function Root() {
             </View>
           </ScrollView>
         )}
-        {loaded && tab === 'review' && (
-          <ReviewScreen verses={verses} now={now} onUpdate={upsertVerse} />
+        {/* Il ripasso resta montato anche nelle altre schede, così la sessione non si perde. */}
+        {loaded && (
+          <View style={{ flex: 1, display: tab === 'review' ? 'flex' : 'none' }}>
+            <ReviewScreen
+              verses={verses}
+              now={now}
+              active={tab === 'review'}
+              onUpdate={upsertVerse}
+            />
+          </View>
         )}
         {loaded && tab === 'verses' && (
           <VersesScreen verses={verses} onSave={upsertVerse} onDelete={deleteVerse} />
@@ -229,29 +234,79 @@ function TabButton({
 function ReviewScreen({
   verses,
   now,
+  active,
   onUpdate,
 }: {
   verses: Verse[];
   now: number;
+  active: boolean; // false quando è aperta un'altra scheda
   onUpdate: (v: Verse) => void;
 }) {
   const { styles, colors } = useTheme();
-  const [queue, setQueue] = useState<Verse[] | null>(null);
+  // Versetti ancora da ripassare nella sessione (id); null = sessione non avviata.
+  const [queueIds, setQueueIds] = useState<string[] | null>(null);
   const [help, setHelp] = useState<HelpMode>('hidden');
   const [revealed, setRevealed] = useState(false);
   const [praise, setPraise] = useState<string | null>(null);
+  const [finalPraise, setFinalPraise] = useState('');
+  const [speaking, setSpeaking] = useState(false);
+  const speechId = useRef(0);
+
+  // I versetti si leggono sempre dall'elenco aggiornato: durante la sessione
+  // possono essere modificati, eliminati o importati da un'altra scheda.
+  const queue = useMemo(() => {
+    if (queueIds === null) return null;
+    const byId = new Map(verses.map((v) => [v.id, v]));
+    const items = queueIds.flatMap((id) => byId.get(id) ?? []);
+    // Se quelli rimasti sono stati tutti eliminati, si torna all'inizio.
+    return queueIds.length > 0 && items.length === 0 ? null : items;
+  }, [queueIds, verses]);
 
   const dueCount = useMemo(() => getDueVerses(verses).length, [verses, now]);
 
-  // Il messaggio di incoraggiamento sparisce da solo dopo qualche secondo.
+  const stopSpeech = useCallback(() => {
+    speechId.current += 1;
+    setSpeaking(false);
+    Speech.stop();
+  }, []);
+
+  const toggleSpeech = (text: string) => {
+    if (speaking) {
+      stopSpeech();
+      return;
+    }
+    // Ignora gli eventi di una lettura precedente, che possono arrivare in ritardo.
+    const id = (speechId.current += 1);
+    const ended = () => {
+      if (speechId.current === id) setSpeaking(false);
+    };
+    setSpeaking(true);
+    Speech.speak(text, {
+      language: 'it-IT',
+      rate: 0.92,
+      onDone: ended,
+      onStopped: ended,
+      onError: ended,
+    });
+  };
+
+  // Cambiando scheda la lettura si ferma.
   useEffect(() => {
-    if (!praise) return;
+    if (!active) stopSpeech();
+  }, [active, stopSpeech]);
+
+  // Il messaggio di incoraggiamento sparisce da solo dopo qualche secondo,
+  // tranne nella schermata finale, dove resta visibile.
+  const finished = queue !== null && queue.length === 0;
+  useEffect(() => {
+    if (!praise || finished) return;
     const t = setTimeout(() => setPraise(null), 6000);
     return () => clearTimeout(t);
-  }, [praise]);
+  }, [praise, finished]);
 
   const startSession = () => {
-    setQueue(getDueVerses(verses));
+    setQueueIds(getDueVerses(verses).map((v) => v.id));
+    setFinalPraise(randomPraise());
     setHelp('hidden');
     setRevealed(false);
     setPraise(null);
@@ -275,14 +330,10 @@ function ReviewScreen({
       setPraise(`👏 Buon inizio con «${current.reference}»! ${randomPraise()}`);
     }
 
-    Speech.stop();
-    setQueue((prev) => {
-      if (!prev) return prev;
-      const rest = prev.slice(1);
-      // Se non ricordato, lo rimetto in fondo per rivederlo nella sessione.
-      if (g === 'again') return [...rest, updated];
-      return rest;
-    });
+    stopSpeech();
+    const rest = queue.slice(1).map((v) => v.id);
+    // Se non ricordato, lo rimetto in fondo per rivederlo nella sessione.
+    setQueueIds(g === 'again' ? [...rest, current.id] : rest);
     setHelp('hidden');
     setRevealed(false);
   };
@@ -329,17 +380,22 @@ function ReviewScreen({
     const memorized = countMemorized(verses);
     return (
       <ScrollView contentContainerStyle={styles.centerContent}>
+        {praise && (
+          <View style={styles.praiseBanner}>
+            <Text style={styles.praiseBannerText}>{praise}</Text>
+          </View>
+        )}
         <View style={styles.emptyBox}>
           <Text style={styles.bigEmoji}>🎉</Text>
           <Text style={styles.emptyTitle}>Ripasso completato</Text>
-          <Text style={styles.emptyText}>Ottimo lavoro. {randomPraise()}</Text>
+          <Text style={styles.emptyText}>Ottimo lavoro. {finalPraise}</Text>
           {memorized > 0 && (
             <Text style={styles.emptyText}>
               Hai già memorizzato {memorized}{' '}
               {memorized === 1 ? 'versetto' : 'versetti'}. 🙌
             </Text>
           )}
-          <Pressable style={styles.primaryBtn} onPress={() => setQueue(null)}>
+          <Pressable style={styles.primaryBtn} onPress={() => setQueueIds(null)}>
             <Text style={styles.primaryBtnText}>Torna all'inizio</Text>
           </Pressable>
         </View>
@@ -389,9 +445,9 @@ function ReviewScreen({
         <View style={styles.actionRow}>
           <Pressable
             style={styles.secondaryBtn}
-            onPress={() => Speech.speak(current.text, { language: 'it-IT', rate: 0.92 })}
+            onPress={() => toggleSpeech(current.text)}
           >
-            <Text style={styles.secondaryBtnText}>🔊 Ascolta</Text>
+            <Text style={styles.secondaryBtnText}>{speaking ? '⏹ Ferma' : '🔊 Ascolta'}</Text>
           </Pressable>
           {!revealed && (
             <Pressable style={styles.secondaryBtn} onPress={() => setRevealed(true)}>
@@ -416,7 +472,7 @@ function ReviewScreen({
         </View>
       )}
 
-      <Pressable style={styles.quitBtn} onPress={() => { Speech.stop(); setQueue(null); }}>
+      <Pressable style={styles.quitBtn} onPress={() => { stopSpeech(); setQueueIds(null); }}>
         <Text style={styles.quitBtnText}>Termina sessione</Text>
       </Pressable>
     </ScrollView>
@@ -646,8 +702,16 @@ function statusLabel(v: Verse): string {
   if (v.lastReviewedAt === null) return '🆕 Mai ripassato';
   const now = Date.now();
   if (v.dueAt <= now) return '🔔 Da ripassare';
-  const days = Math.ceil((v.dueAt - now) / (24 * 60 * 60 * 1000));
-  return days <= 1 ? '⏳ Prossimo ripasso: domani' : `⏳ Prossimo ripasso tra ${days} giorni`;
+  const minutes = Math.ceil((v.dueAt - now) / (60 * 1000));
+  if (minutes < 60) {
+    return `⏳ Prossimo ripasso tra ${minutes} ${minutes === 1 ? 'minuto' : 'minuti'}`;
+  }
+  // Giorni di calendario, non blocchi di 24 ore.
+  const days = Math.round(
+    (new Date(v.dueAt).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / DAY_MS
+  );
+  if (days === 0) return '⏳ Prossimo ripasso: più tardi oggi';
+  return days === 1 ? '⏳ Prossimo ripasso: domani' : `⏳ Prossimo ripasso tra ${days} giorni`;
 }
 
 /* ----------------------------- PROGRESSI ----------------------------- */
@@ -775,7 +839,9 @@ function SettingsScreen({
       if (!imported) return; // annullato dall'utente
       showDialog(
         'Importare versetti',
-        `Trovati ${imported.length} versetti nel file. Come vuoi procedere?`,
+        `${
+          imported.length === 1 ? 'Trovato 1 versetto' : `Trovati ${imported.length} versetti`
+        } nel file. Se unisci, i versetti che hai già mantengono il tuo testo e i progressi più recenti.`,
         [
           { text: 'Annulla', style: 'cancel' },
           {
@@ -909,11 +975,6 @@ function OptionBtn({ label, active, onPress }: { label: string; active: boolean;
   );
 }
 
-// Testo semplificato per la ricerca: minuscolo e senza accenti.
-function normalizeSearch(s: string): string {
-  return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
-}
-
 /* ----------------------------- GUIDA ----------------------------- */
 
 function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
@@ -953,7 +1014,9 @@ function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => voi
           <Text style={styles.guideP}>
             Vai su “Ripasso” e tocca “Inizia il ripasso”. Prova a recitare il
             versetto a memoria, poi tocca “👁 Mostra testo” per controllare. Puoi
-            anche toccare “🔊 Ascolta” per sentirlo letto ad alta voce.
+            anche toccare “🔊 Ascolta” per sentirlo letto ad alta voce e
+            “⏹ Ferma” per interromperlo. Se passi a un'altra scheda, il ripasso
+            riprende da dove eri rimasto.
           </Text>
 
           <Text style={styles.guideH}>4. Gli aiuti</Text>
@@ -989,7 +1052,8 @@ function GuideModal({ visible, onClose }: { visible: boolean; onClose: () => voi
             Sempre in “Impostazioni”, “Esporta dati” crea un file con i tuoi
             versetti che puoi salvare o inviarti (Drive, WhatsApp, email).
             “Importa dati” ti permette di ricaricarli, ad esempio su un nuovo
-            telefono.
+            telefono. Con “Unisci ai miei” i versetti che hai già mantengono il
+            tuo testo e i progressi più recenti.
           </Text>
 
           <Text style={styles.guideH}>📞 Hai bisogno di aiuto?</Text>
