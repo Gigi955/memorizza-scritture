@@ -7,29 +7,31 @@ export type ParsedReference = {
   verse: number; // es. 16
 };
 
-// Estrae libro, capitolo e versetto da un riferimento.
-// Cerca l'ultima coppia "numero:numero" nel testo, così "1 Corinzi 13:4"
-// diventa book="1 Corinzi", chapter=13, verse=4.
+// Libro (con l'eventuale numero iniziale, es. "1 Corinti"), capitolo e versetto.
+const REFERENCE_RE = /^((?:[1-3]\s*[ªa°º]?[\s.]*)?[^\d]*[^\d\s])\s*(\d+)(?:\s*[:.,]\s*(\d+))?/;
+
+// Estrae libro, capitolo e versetto da un riferimento. Se i passi sono più di
+// uno ("Giovanni 3:16, 17:3") conta il primo; il versetto può mancare ("Salmo 23").
 export function parseReference(reference: string): ParsedReference {
   const ref = reference.trim();
-  // Trova tutte le coppie tipo "13:4" / "13.4" / "13,4" e usa l'ultima.
-  const matches = [...ref.matchAll(/(\d+)\s*[:.,]\s*(\d+)/g)];
-  if (matches.length === 0) {
-    return { book: ref, chapter: 0, verse: 0 };
+  const match = ref.match(REFERENCE_RE);
+  if (!match) return { book: ref, chapter: 0, verse: 0 };
+  const book = match[1].trim();
+  const first = parseInt(match[2], 10);
+  if (match[3] === undefined) {
+    // Nei libri di un solo capitolo "Giuda 3" indica il versetto 3.
+    return SINGLE_CHAPTER_BOOKS.has(bookOrder(book))
+      ? { book, chapter: 1, verse: first }
+      : { book, chapter: first, verse: 0 };
   }
-  const last = matches[matches.length - 1];
-  const chapter = parseInt(last[1], 10) || 0;
-  const verse = parseInt(last[2], 10) || 0;
-  // Il libro è tutto ciò che precede la coppia trovata.
-  const book = ref.slice(0, last.index).trim();
-  return { book: book || ref, chapter, verse };
+  return { book, chapter: first, verse: parseInt(match[3], 10) };
 }
 
 // Ordine dei 66 libri della Bibbia (da Genesi a Rivelazione).
 // Per ogni libro: nome principale seguito da varianti e abbreviazioni comuni.
 const BIBLE_BOOKS: string[][] = [
   // Scritture Ebraico-Aramaiche
-  ['Genesi', 'gen', 'ge'],
+  ['Genesi', 'gen', 'ge', 'gn'],
   ['Esodo', 'es', 'eso'],
   ['Levitico', 'lev', 'lv', 'le'],
   ['Numeri', 'nu', 'num', 'nm'],
@@ -60,7 +62,7 @@ const BIBLE_BOOKS: string[][] = [
   ['Gioele', 'gle', 'gl'],
   ['Amos', 'am'],
   ['Abdia', 'abd', 'ad'],
-  ['Giona', 'gna', 'gn'],
+  ['Giona', 'gna'],
   ['Michea', 'mic', 'mi'],
   ['Naum', 'nahum', 'na'],
   ['Abacuc', 'habacuc', 'aba', 'ab'],
@@ -99,13 +101,17 @@ const BIBLE_BOOKS: string[][] = [
 ];
 
 // Normalizza il nome di un libro: minuscolo, senza accenti, spazi o punti;
-// "I/II/III" iniziali diventano "1/2/3" (es. "II Re" → "2re").
+// "I/II/III" e "Prima/Seconda/Terza" iniziali diventano "1/2/3" (es. "II Re" → "2re").
+const ORDINALS: Record<string, string> = { prim: '1 ', second: '2 ', terz: '3 ' };
 function normalizeBook(name: string): string {
   return name
     .toLowerCase()
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
     .replace(/^\s*(iii|ii|i)(?=[\s.])/, (m) => String(m.trim().length))
+    .replace(/^\s*(prim|second|terz)[ao]\s+/, (_, n) => ORDINALS[n])
+    .replace(/^\s*([1-3])\s*[ªa°º](?=[\s.])/, '$1')
+    .replace(/^(\s*[1-3]?[\s.]*)lettera\s+(di|a|ai|agli)\s+/, '$1')
     .replace(/[^a-z0-9]/g, '');
 }
 
@@ -118,6 +124,11 @@ BIBLE_BOOKS.forEach((names, i) => {
   }
 });
 const FULL_NAMES = BIBLE_BOOKS.map((names) => normalizeBook(names[0]));
+const SINGLE_CHAPTER_BOOKS = new Set(
+  ['Abdia', 'Filemone', '2 Giovanni', '3 Giovanni', 'Giuda'].map((n) =>
+    FULL_NAMES.indexOf(normalizeBook(n))
+  )
+);
 
 // Posizione del libro nella Bibbia (0 = Genesi … 65 = Rivelazione);
 // i libri non riconosciuti vanno in fondo.
@@ -134,6 +145,10 @@ export function bookOrder(book: string): number {
   return BIBLE_BOOKS.length;
 }
 
+function comparePassage(a: ParsedReference, b: ParsedReference): number {
+  return a.chapter - b.chapter || a.verse - b.verse;
+}
+
 // Ordine biblico: libro (da Genesi a Rivelazione), poi capitolo, poi versetto.
 export function compareByBibleOrder(a: Verse, b: Verse): number {
   const pa = parseReference(a.reference);
@@ -142,18 +157,28 @@ export function compareByBibleOrder(a: Verse, b: Verse): number {
   const ob = bookOrder(pb.book);
   if (oa !== ob) return oa - ob;
   // Libri non riconosciuti: tra loro in ordine alfabetico.
-  const byBook = pa.book.localeCompare(pb.book, 'it', { sensitivity: 'base' });
-  if (byBook !== 0) return byBook;
-  if (pa.chapter !== pb.chapter) return pa.chapter - pb.chapter;
-  return pa.verse - pb.verse;
+  if (oa === BIBLE_BOOKS.length) {
+    const byBook = pa.book.localeCompare(pb.book, 'it', { sensitivity: 'base' });
+    if (byBook !== 0) return byBook;
+  }
+  return comparePassage(pa, pb);
+}
+
+// Nome usato per l'ordine alfabetico: le varianti dello stesso nome ("Salmo" e
+// "Salmi", "I Corinzi" e "1 Corinti") stanno insieme; i nomi del tutto diversi
+// ("Apocalisse") restano dove li cercherebbe chi li ha scritti.
+function alphabeticalName(book: string): string {
+  const i = bookOrder(book);
+  if (i === BIBLE_BOOKS.length) return book;
+  return FULL_NAMES[i].startsWith(normalizeBook(book).slice(0, 4)) ? BIBLE_BOOKS[i][0] : book;
 }
 
 // Confronta due versetti per libro (A→Z), poi capitolo, poi versetto.
 export function compareByReference(a: Verse, b: Verse): number {
   const pa = parseReference(a.reference);
   const pb = parseReference(b.reference);
-  const byBook = pa.book.localeCompare(pb.book, 'it', { sensitivity: 'base' });
-  if (byBook !== 0) return byBook;
-  if (pa.chapter !== pb.chapter) return pa.chapter - pb.chapter;
-  return pa.verse - pb.verse;
+  const byBook = alphabeticalName(pa.book).localeCompare(alphabeticalName(pb.book), 'it', {
+    sensitivity: 'base',
+  });
+  return byBook || comparePassage(pa, pb);
 }
